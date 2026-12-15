@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>JP Assist — Offline .tar Study Viewer</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">🇯🇵 JP Assist Offline</div>
+        <span id="sessionTitle" class="session-title hidden"></span>
+      </div>
+      <div class="topbar-right">
+        <button id="mobileChaptersBtn" class="btn btn-ghost hidden mobile-only">📑 Chapters</button>
+        <label class="btn btn-primary file-btn">
+          📦 Open .tar
+          <input type="file" id="tarFileInput" accept=".tar" hidden />
+        </label>
+      </div>
+    </header>
+
+    <!-- Landing / Drop Screen -->
+    <main id="landingView" class="landing-view">
+      <div class="landing-card" id="dropZone">
+        <div class="landing-icon">📦</div>
+        <h1>Offline Japanese Study Viewer</h1>
+        <p class="muted">Open an exported <code>.tar</code> session file directly in your browser. Zero server, zero upload, zero-copy video/audio slicing via <code>File.slice()</code>.</p>
+        <label class="btn btn-primary">
+          Choose .tar File
+          <input type="file" id="landingTarInput" accept=".tar" hidden />
+        </label>
+        <p class="hint">Or drag &amp; drop a <code>.tar</code> archive anywhere on this page</p>
+        <div id="landingError" class="error-box hidden"></div>
+      </div>
+    </main>
+
+    <!-- Study View -->
+    <main id="studyView" class="study-view hidden">
+      <!-- Left Collapsible Chapter Playlist -->
+      <aside id="chapterSidebar" class="chapter-sidebar">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Chapters</span>
+          <div class="sidebar-header-actions">
+            <label class="auto-adv-label" title="Auto-advance to next ready chapter">
+              <input type="checkbox" id="autoAdvanceToggle" />
+              <span>Auto-next</span>
+            </label>
+            <button id="collapseChaptersBtn" class="icon-btn desktop-only" title="Collapse">◀</button>
+            <button id="closeChaptersDrawerBtn" class="icon-btn mobile-only" title="Close">✕</button>
+          </div>
+        </div>
+        <div id="chapterList" class="chapter-list"></div>
+      </aside>
+
+      <button id="expandChaptersBtn" class="expand-chapters-pill hidden" title="Show chapters">📑</button>
+
+      <!-- Center Media + Transcript -->
+      <section class="study-center">
+        <div id="mediaPanel" class="media-panel">
+          <div class="media-player-wrap">
+            <video id="videoPlayer" class="media-el hidden" controls playsinline preload="metadata"></video>
+            <audio id="audioPlayer" class="media-el hidden" controls preload="metadata"></audio>
+          </div>
+          <div class="player-controls-bar">
+            <div class="controls-left">
+              <button id="playPauseBtn" class="ctrl-btn">▶ Play</button>
+              <button id="repeatSentenceBtn" class="ctrl-btn">🔁 Repeat: Off</button>
+              <button id="autoScrollBtn" class="ctrl-btn active">📜 Auto-scroll</button>
+              <label class="speed-label">
+                Speed
+                <select id="playbackSpeed">
+                  <option value="0.5">0.5x</option>
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2x</option>
+                </select>
+              </label>
+            </div>
+            <div class="controls-right">
+              <div id="jaModeToggleGroup" class="segmented mobile-only hidden">
+                <button class="seg-btn active" data-jamode="study">Study</button>
+                <button class="seg-btn" data-jamode="wordjump">Word Jump</button>
+              </div>
+              <input id="transcriptSearch" class="search-input" type="search" placeholder="🔍 Search..." />
+              <button id="collapsePlayerBtn" class="icon-btn" title="Minimize player">▲</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="textModeToolbar" class="text-toolbar hidden">
+          <span id="textModeBadge" class="badge">📄 Offline Text Review</span>
+          <input id="textSearch" class="search-input" type="search" placeholder="🔍 Search sentences..." />
+        </div>
+
+        <div id="transcriptContainer" class="transcript-container"></div>
+      </section>
+
+      <!-- Right Explanation & Saved Q&A Panel -->
+      <aside id="explainPanel" class="explain-panel">
+        <div class="sheet-drag-handle mobile-only"></div>
+        <div class="explain-header">
+          <div class="segmented">
+            <button class="seg-btn active" data-tab="explain">Annotation</button>
+            <button class="seg-btn" data-tab="qa">Saved Q&amp;A <span id="qaCountBadge" class="mini-badge">0</span></button>
+          </div>
+          <button id="closeExplainSheetBtn" class="icon-btn mobile-only" title="Close">✕</button>
+        </div>
+        <div id="explainTabBody" class="explain-body">
+          <div class="explain-placeholder">
+            <p>Click any <span class="ann-demo ann-vocab">underlined word</span>, <span class="ann-demo ann-phrase">phrase</span>, or <span class="ann-demo ann-grammar">grammar</span> item to inspect its saved explanation.</p>
+            <p>Sentences with a <strong>Q&amp;A</strong> badge contain saved AI explanations in the <strong>Saved Q&amp;A</strong> tab.</p>
+          </div>
+        </div>
+        <div id="qaTabBody" class="explain-body hidden"></div>
+      </aside>
+    </main>
+
+    <div id="dropOverlay" class="drop-overlay hidden">
+      <div class="drop-card">Drop <code>.tar</code> session archive to open offline</div>
+    </div>
+    <div id="mobileBackdrop" class="mobile-backdrop hidden"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
