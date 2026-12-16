@@ -149,10 +149,28 @@
     }
 
     const chapters = new Map();
+    const dubBlobs = new Map();
+    const dubVideoBlobs = new Map();
     for (const [rel, ent] of byRel.entries()) {
       if (/^chapters\/ch_\d+\.json$/.test(rel)) {
         const chObj = JSON.parse(await file.slice(ent.offset, ent.offset + ent.size).text());
         chapters.set(chObj.chapter_id, chObj);
+        continue;
+      }
+      const dvm = /^chapters\/(ch_\d+)_dub\.mp4$/.exec(rel);
+      if (dvm) {
+        dubVideoBlobs.set(
+          dvm[1],
+          file.slice(ent.offset, ent.offset + ent.size, "video/mp4")
+        );
+        continue;
+      }
+      const dm = /^chapters\/(ch_\d+)_dub\.(m4a|mp3|wav)$/.exec(rel);
+      if (dm) {
+        dubBlobs.set(
+          dm[1],
+          file.slice(ent.offset, ent.offset + ent.size, guessMimeType(rel))
+        );
       }
     }
 
@@ -176,7 +194,7 @@
       );
     }
 
-    return { meta, chapters, qaHistory, mediaBlob };
+    return { meta, chapters, qaHistory, mediaBlob, dubBlobs, dubVideoBlobs };
   }
 
   // Export parser helpers for automated tests in Node/headless browser
@@ -314,9 +332,15 @@
   const state = {
     bundle: null,
     mediaUrl: null,
+    dubMediaUrl: null,
+    activeBlobKey: "",
+    activeMediaIsDub: false,
+    activeMediaChapterStart: 0,
+    mediaSwapSeq: 0,
     currentChapterId: null,
     activeTab: "explain",
     jaMobileMode: "study",
+    audioChannel: "original",
     repeatSentence: false,
     autoScroll: true,
     activeSegmentId: null,
@@ -325,9 +349,178 @@
   };
 
   function isMobile() { return window.innerWidth < 1024; }
+  function getCurrentChapterMeta() {
+    return state.bundle?.meta?.chapters?.find((c) => c.id === state.currentChapterId) || null;
+  }
+  function hasMergedDubVideo(chId) {
+    return Boolean(state.bundle?.meta?.has_video && state.bundle?.dubVideoBlobs?.has(chId));
+  }
+  function hasDubAvailable(chId) {
+    return Boolean(hasMergedDubVideo(chId) || state.bundle?.dubBlobs?.has(chId));
+  }
+  function isDubChannelActive() {
+    const meta = state.bundle?.meta;
+    const ch = getCurrentChapterMeta();
+    return Boolean(
+      state.audioChannel === "dub" &&
+        meta &&
+        meta.source_lang !== "ja" &&
+        ch &&
+        ch.dub_status === "ready" &&
+        hasDubAvailable(ch.id)
+    );
+  }
+  function isAudioOnlyDub() {
+    const ch = getCurrentChapterMeta();
+    return Boolean(isDubChannelActive() && !state.bundle?.meta?.has_video && ch && state.bundle?.dubBlobs?.has(ch.id));
+  }
+  function isDualSyncLegacyDub() {
+    const ch = getCurrentChapterMeta();
+    return Boolean(isDubChannelActive() && state.bundle?.meta?.has_video && ch && !hasMergedDubVideo(ch.id) && state.bundle?.dubBlobs?.has(ch.id));
+  }
+  function getChapterStartOffset() {
+    return Number(getCurrentChapterMeta()?.start || 0);
+  }
+  function getEffectiveSegmentTiming(seg) {
+    if (isDubChannelActive() && seg.dub_start !== null && seg.dub_start !== undefined) {
+      return {
+        start: seg.dub_start,
+        end: seg.dub_end !== null && seg.dub_end !== undefined ? seg.dub_end : seg.dub_start,
+      };
+    }
+    return { start: seg.start, end: seg.end };
+  }
   function getActiveMediaEl() {
-    if (!state.bundle || !state.bundle.mediaBlob) return null;
-    return state.bundle.meta.has_video ? $("videoPlayer") : $("audioPlayer");
+    if (!state.bundle || state.bundle.meta?.source_type === "text") return null;
+    if (state.bundle.meta.has_video && state.bundle.mediaBlob) return $("videoPlayer");
+    if (state.bundle.mediaBlob) return $("audioPlayer");
+    return null;
+  }
+  function getCurrentPlaybackGlobalTime() {
+    if (!state.bundle?.meta) return 0;
+    const p = getActiveMediaEl();
+    if (!p) return 0;
+    if (state.activeMediaIsDub && !isDualSyncLegacyDub()) {
+      return state.activeMediaChapterStart + Number(p.currentTime || 0);
+    }
+    return Number(p.currentTime || 0);
+  }
+  function swapPlayerBlobSource(player, blobKey, blob, { seekTo = null, shouldPlay = false, rate = 1 } = {}) {
+    if (!player || !blob) return;
+    if (state.activeBlobKey === blobKey) {
+      player.muted = false;
+      player.playbackRate = rate;
+      return;
+    }
+    const seq = ++state.mediaSwapSeq;
+    state.activeBlobKey = blobKey;
+    if (state.mediaUrl) {
+      URL.revokeObjectURL(state.mediaUrl);
+      state.mediaUrl = null;
+    }
+    state.mediaUrl = URL.createObjectURL(blob);
+    player.pause();
+    player.muted = false;
+    player.classList.remove("hidden");
+    player.src = state.mediaUrl;
+    player.playbackRate = rate;
+
+    const finishSwap = () => {
+      if (seq !== state.mediaSwapSeq) return;
+      if (seekTo !== null && seekTo !== undefined && Number.isFinite(seekTo)) {
+        const clamped = Math.max(0, seekTo);
+        player.currentTime = Number.isFinite(player.duration) && player.duration > 0
+          ? Math.min(clamped, Math.max(0, player.duration - 0.05))
+          : clamped;
+      }
+      player.playbackRate = rate;
+      if (shouldPlay) player.play().catch(() => {});
+    };
+    if (player.readyState >= 1) {
+      finishSwap();
+    } else {
+      player.addEventListener("loadedmetadata", finishSwap, { once: true });
+      player.load();
+    }
+  }
+  function applyAudioChannelUI({ preservePlayback = false } = {}) {
+    const meta = state.bundle?.meta;
+    const ch = getCurrentChapterMeta();
+    const hasMedia = Boolean(state.bundle?.mediaBlob && meta && meta.source_type !== "text");
+    const dubReady = Boolean(
+      hasMedia &&
+        meta.source_lang !== "ja" &&
+        ch &&
+        ch.dub_status === "ready" &&
+        hasDubAvailable(ch.id)
+    );
+    $("audioChannelGroup").classList.toggle("hidden", !dubReady);
+    if (!dubReady && state.audioChannel === "dub") {
+      state.audioChannel = "original";
+    }
+    document.querySelectorAll("#audioChannelGroup [data-channel]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.channel === state.audioChannel)
+    );
+    const dubActive = isDubChannelActive();
+    const jaDisplay = Boolean(hasMedia && meta && (meta.source_lang === "ja" || dubActive));
+    $("jaModeToggleGroup").classList.toggle("hidden", !jaDisplay);
+
+    const vp = $("videoPlayer");
+    const ap = $("audioPlayer");
+    const dap = $("dubAudioPlayer");
+    const player = getActiveMediaEl();
+    if (!hasMedia || !player) return;
+
+    const rate = parseFloat($("playbackSpeed").value || "1");
+    const chStart = getChapterStartOffset();
+    const dualLegacy = isDualSyncLegacyDub();
+
+    // Clean up legacy secondary audio element when using merged dub.mp4 or audio swap
+    if (state.dubMediaUrl) {
+      URL.revokeObjectURL(state.dubMediaUrl);
+      state.dubMediaUrl = null;
+    }
+    dap.pause();
+    dap.removeAttribute("src");
+    dap.load();
+    dap.classList.add("hidden");
+
+    if (dualLegacy && ch && state.bundle.dubBlobs.has(ch.id)) {
+      vp.muted = true;
+      state.dubMediaUrl = URL.createObjectURL(state.bundle.dubBlobs.get(ch.id));
+      dap.src = state.dubMediaUrl;
+      dap.playbackRate = rate;
+      dap.currentTime = Math.max(0, Number(vp.currentTime || 0) - chStart);
+      if (!vp.paused) dap.play().catch(() => {});
+      return;
+    }
+
+    const useSingleDubSrc = Boolean(
+      dubActive &&
+        ch &&
+        ((meta.has_video && state.bundle.dubVideoBlobs?.has(ch.id)) ||
+          (!meta.has_video && state.bundle.dubBlobs?.has(ch.id)))
+    );
+    const nextBlobKey = useSingleDubSrc ? `dub:${ch.id}` : "orig";
+    const nextBlob = useSingleDubSrc
+      ? (meta.has_video ? state.bundle.dubVideoBlobs.get(ch.id) : state.bundle.dubBlobs.get(ch.id))
+      : state.bundle.mediaBlob;
+
+    let seekTo = null;
+    let shouldPlay = false;
+    if (preservePlayback && state.activeBlobKey && state.activeBlobKey !== nextBlobKey) {
+      shouldPlay = !player.paused;
+      const prevGlobal = state.activeMediaIsDub
+        ? state.activeMediaChapterStart + Number(player.currentTime || 0)
+        : Number(player.currentTime || 0);
+      seekTo = useSingleDubSrc ? Math.max(0, prevGlobal - chStart) : Math.max(0, prevGlobal);
+    } else if (state.activeBlobKey && state.activeBlobKey !== nextBlobKey && ch && ch.start !== null) {
+      seekTo = useSingleDubSrc ? 0 : ch.start;
+    }
+
+    state.activeMediaIsDub = useSingleDubSrc;
+    state.activeMediaChapterStart = useSingleDubSrc ? chStart : 0;
+    swapPlayerBlobSource(player, nextBlobKey, nextBlob, { seekTo, shouldPlay, rate });
   }
 
   function openMobileExplainSheet() {
@@ -350,6 +543,11 @@
         URL.revokeObjectURL(state.mediaUrl);
         state.mediaUrl = null;
       }
+      if (state.dubMediaUrl) {
+        URL.revokeObjectURL(state.dubMediaUrl);
+        state.dubMediaUrl = null;
+      }
+      state.audioChannel = "original";
       state.bundle = bundle;
       openBundleInStudyView(bundle);
     } catch (err) {
@@ -377,18 +575,22 @@
       meta.source_type === "text" ? "📄 Offline Text" : "📝 Lightweight Archive (No Media)";
     $("jaModeToggleGroup").classList.toggle("hidden", isTextOnly || meta.source_lang !== "ja");
 
-    for (const el of [$("videoPlayer"), $("audioPlayer")]) {
+    state.mediaSwapSeq += 1;
+    state.activeBlobKey = "";
+    state.activeMediaIsDub = false;
+    state.activeMediaChapterStart = 0;
+    for (const el of [$("videoPlayer"), $("audioPlayer"), $("dubAudioPlayer")]) {
       el.pause();
       el.removeAttribute("src");
       el.load();
       el.classList.add("hidden");
     }
+    $("videoPlayer").muted = false;
     if (hasMedia) {
-      state.mediaUrl = URL.createObjectURL(mediaBlob);
       const player = meta.has_video ? $("videoPlayer") : $("audioPlayer");
-      player.classList.remove("hidden");
-      player.src = state.mediaUrl;
-      player.playbackRate = parseFloat($("playbackSpeed").value || "1");
+      swapPlayerBlobSource(player, "orig", mediaBlob, {
+        rate: parseFloat($("playbackSpeed").value || "1"),
+      });
     }
 
     const qaCount = (qaHistory?.entries || []).length;
@@ -432,12 +634,20 @@
 
   function selectChapter(chapterId, shouldSeek) {
     state.currentChapterId = chapterId;
+    applyAudioChannelUI({ preservePlayback: false });
     renderChapters(state.bundle.meta, state.bundle.chapters);
     renderTranscript();
     const ch = state.bundle.meta.chapters.find((c) => c.id === chapterId);
     const p = getActiveMediaEl();
-    if (shouldSeek && p && ch && ch.start !== null) {
-      p.currentTime = ch.start;
+    if (shouldSeek && p && ch && ch.start !== null && p.readyState >= 1) {
+      if (state.activeMediaIsDub) {
+        p.currentTime = 0;
+      } else {
+        p.currentTime = ch.start;
+        if (isDualSyncLegacyDub()) {
+          $("dubAudioPlayer").currentTime = 0;
+        }
+      }
     }
   }
 
@@ -461,34 +671,87 @@
 
     const hasMedia = Boolean(state.bundle.mediaBlob && meta.source_type !== "text");
     const isJaSource = meta.source_lang === "ja";
+    const dubActive = isDubChannelActive();
     const showCompactMobileJa = hasMedia && isJaSource && isMobile();
 
     for (const seg of chData.segments) {
+      const timing = getEffectiveSegmentTiming(seg);
       const row = document.createElement("div");
       row.className = "sentence-row";
       if (state.activeSegmentId === seg.id) row.classList.add("active");
 
       const num = document.createElement("div");
-      num.className = `sentence-num${!hasMedia || seg.start === null ? " no-jump" : ""}`;
+      num.className = `sentence-num${!hasMedia || timing.start === null ? " no-jump" : ""}`;
       num.textContent = String(seg.id + 1);
-      if (hasMedia && seg.start !== null) {
-        num.addEventListener("click", () => jumpToTime(seg.start, seg.id));
+      if (hasMedia && timing.start !== null) {
+        num.addEventListener("click", () => jumpToTime(timing.start, seg.id));
       }
       row.appendChild(num);
 
       const body = document.createElement("div");
       body.className = "sentence-body";
 
-      if (isJaSource) {
-        const hasWords = hasMedia && Array.isArray(seg.words) && seg.words.length > 0;
-        if (hasWords && (!showCompactMobileJa || state.jaMobileMode === "wordjump")) {
+      if (hasMedia && !isJaSource && dubActive) {
+        // Row 1: Media + non-ja + Dub Yes
+        const upperText = (seg.dub_text && seg.dub_text.trim()) ? seg.dub_text : (seg.ja_text || seg.original_text);
+        const dubWords = Array.isArray(seg.dub_words) ? seg.dub_words : [];
+        const wordsDiv = document.createElement("div");
+        wordsDiv.className = "sentence-words";
+        wordsDiv.appendChild(
+          buildWordJumpFragment(
+            upperText,
+            dubWords,
+            (w) => { if (w.start !== null) jumpToTime(w.start, seg.id); },
+            (span, w) => state.wordEntries.push({ span, start: w.start, end: w.end, segmentId: seg.id, text: w.text || "" })
+          )
+        );
+        if (!dubWords.length && timing.start !== null) {
+          wordsDiv.addEventListener("click", () => jumpToTime(timing.start, seg.id));
+        }
+        body.appendChild(wordsDiv);
+
+        if (seg.ja_text) {
+          const jaDiv = document.createElement("div");
+          jaDiv.className = "sentence-ja";
+          jaDiv.appendChild(buildAnnotatedTextFragment(seg.ja_text, seg.annotations, (ann) => showAnnotation(ann)));
+          body.appendChild(jaDiv);
+        }
+      } else if (hasMedia && !isJaSource) {
+        // Row 2: Media + non-ja + Dub No
+        const origWords = Array.isArray(seg.words) ? seg.words : [];
+        const origDiv = document.createElement("div");
+        origDiv.className = `sentence-orig${origWords.length ? " sentence-orig-words" : ""}${timing.start === null ? " no-jump" : ""}`;
+        origDiv.appendChild(
+          buildWordJumpFragment(
+            seg.original_text,
+            origWords,
+            (w) => { if (w.start !== null) jumpToTime(w.start, seg.id); },
+            (span, w) => state.wordEntries.push({ span, start: w.start, end: w.end, segmentId: seg.id, text: w.text || "" })
+          )
+        );
+        if (timing.start !== null) {
+          origDiv.addEventListener("click", () => jumpToTime(timing.start, seg.id));
+        }
+        body.appendChild(origDiv);
+
+        if (seg.ja_text) {
+          const jaDiv = document.createElement("div");
+          jaDiv.className = "sentence-ja";
+          jaDiv.appendChild(buildAnnotatedTextFragment(seg.ja_text, seg.annotations, (ann) => showAnnotation(ann)));
+          body.appendChild(jaDiv);
+        }
+      } else if (hasMedia && isJaSource) {
+        // Row 3: Media + ja -> selected vi/en
+        const jaSrcText = seg.ja_text || seg.original_text;
+        const jaWords = Array.isArray(seg.words) ? seg.words : [];
+        if (jaWords.length && (!showCompactMobileJa || state.jaMobileMode === "wordjump")) {
           const wordsDiv = document.createElement("div");
           wordsDiv.className = "sentence-words";
           wordsDiv.appendChild(
             buildWordJumpFragment(
-              seg.ja_text || seg.original_text,
-              seg.words,
-              (w) => { if (hasMedia && w.start !== null) jumpToTime(w.start, seg.id); },
+              jaSrcText,
+              jaWords,
+              (w) => { if (w.start !== null) jumpToTime(w.start, seg.id); },
               (span, w) => state.wordEntries.push({ span, start: w.start, end: w.end, segmentId: seg.id, text: w.text || "" })
             )
           );
@@ -498,19 +761,21 @@
           const jaDiv = document.createElement("div");
           jaDiv.className = "sentence-ja";
           jaDiv.appendChild(
-            buildAnnotatedTextFragment(seg.ja_text || seg.original_text, seg.annotations, (ann) =>
-              showAnnotation(ann)
-            )
+            buildAnnotatedTextFragment(jaSrcText, seg.annotations, (ann) => showAnnotation(ann))
           );
           body.appendChild(jaDiv);
         }
-      } else {
-        const origDiv = document.createElement("div");
-        origDiv.className = `sentence-orig${!hasMedia || seg.start === null ? " no-jump" : ""}`;
-        origDiv.textContent = seg.original_text;
-        if (hasMedia && seg.start !== null) {
-          origDiv.addEventListener("click", () => jumpToTime(seg.start, seg.id));
+        if (seg.translated_text && seg.translated_text.trim()) {
+          const transDiv = document.createElement("div");
+          transDiv.className = "sentence-trans";
+          transDiv.textContent = seg.translated_text;
+          body.appendChild(transDiv);
         }
+      } else if (!hasMedia && !isJaSource) {
+        // Row 4: Text + non-ja -> ja
+        const origDiv = document.createElement("div");
+        origDiv.className = "sentence-orig no-jump";
+        origDiv.textContent = seg.original_text;
         body.appendChild(origDiv);
 
         if (seg.ja_text) {
@@ -518,6 +783,20 @@
           jaDiv.className = "sentence-ja";
           jaDiv.appendChild(buildAnnotatedTextFragment(seg.ja_text, seg.annotations, (ann) => showAnnotation(ann)));
           body.appendChild(jaDiv);
+        }
+      } else {
+        // Row 5: Text + ja -> selected vi/en
+        const jaSrcText = seg.ja_text || seg.original_text;
+        const jaDiv = document.createElement("div");
+        jaDiv.className = "sentence-ja";
+        jaDiv.appendChild(buildAnnotatedTextFragment(jaSrcText, seg.annotations, (ann) => showAnnotation(ann)));
+        body.appendChild(jaDiv);
+
+        if (seg.translated_text && seg.translated_text.trim()) {
+          const transDiv = document.createElement("div");
+          transDiv.className = "sentence-trans";
+          transDiv.textContent = seg.translated_text;
+          body.appendChild(transDiv);
         }
       }
 
@@ -556,6 +835,7 @@
         <div class="explain-meta">
           ${ann.reading ? `Reading: <strong>${escapeHtml(ann.reading)}</strong>` : ""}
           ${ann.base_form ? ` · Base: <strong>${escapeHtml(ann.base_form)}</strong>` : ""}
+          ${ann.vi_kanji ? ` · Vi-Kanji: <strong>${escapeHtml(ann.vi_kanji)}</strong>` : ""}
         </div>
         <div class="md-body">${renderMarkdownSafe(ann.explanation || "")}</div>
       </div>
@@ -589,6 +869,14 @@
     for (const entry of entries) {
       const card = document.createElement("div");
       card.className = "explain-card";
+      const followupsHtml = (entry.followups || [])
+        .map((t) => {
+          const roleClass = t.role === "user" ? "user" : "assistant";
+          const roleLabel = t.role === "user" ? "You" : "Tutor";
+          const contentHtml = t.role === "user" ? escapeHtml(t.content) : renderMarkdownSafe(t.content);
+          return `<div class="chat-bubble ${roleClass}"><div class="chat-bubble-role">${roleLabel}</div><div class="md-body">${contentHtml}</div></div>`;
+        })
+        .join("");
       card.innerHTML = `
         <div class="explain-card-head">
           <strong>${escapeHtml(entry.selected_text)}</strong>
@@ -599,6 +887,7 @@
         </div>
         <div class="explain-meta">${escapeHtml(entry.chapter_id)} #${entry.segment_id + 1} · ${escapeHtml(entry.model)}</div>
         <div class="md-body">${renderMarkdownSafe(entry.response_markdown)}</div>
+        ${followupsHtml ? `<div class="explain-chat-thread" style="margin-top:8px;">${followupsHtml}</div>` : ""}
       `;
       body.appendChild(card);
     }
@@ -607,7 +896,18 @@
   function jumpToTime(seconds, segmentId = null) {
     const p = getActiveMediaEl();
     if (!p || seconds === null || seconds === undefined) return;
-    p.currentTime = Math.max(0, seconds);
+    const chStart = getChapterStartOffset();
+    if (state.activeMediaIsDub && !isDualSyncLegacyDub()) {
+      p.currentTime = Math.max(0, seconds - chStart);
+    } else {
+      p.currentTime = Math.max(0, seconds);
+      if (isDualSyncLegacyDub()) {
+        const dap = $("dubAudioPlayer");
+        dap.currentTime = Math.max(0, seconds - chStart);
+        dap.playbackRate = parseFloat($("playbackSpeed").value || "1");
+        dap.play().catch(() => {});
+      }
+    }
     p.play().catch(() => {});
     if (segmentId !== null) setActiveSegment(segmentId, false);
   }
@@ -628,10 +928,19 @@
   }
 
   function onTimeUpdate(player) {
-    const t = player.currentTime;
+    if (player !== getActiveMediaEl()) return;
+    const t = getCurrentPlaybackGlobalTime();
     const meta = state.bundle?.meta;
     const chData = state.bundle?.chapters.get(state.currentChapterId);
     if (!meta || !chData) return;
+
+    if (isDualSyncLegacyDub() && player === $("videoPlayer")) {
+      const dap = $("dubAudioPlayer");
+      const targetLocal = Math.max(0, t - getChapterStartOffset());
+      if (Math.abs(dap.currentTime - targetLocal) > 0.25 && dap.readyState >= 2) {
+        dap.currentTime = targetLocal;
+      }
+    }
 
     let activeWordSeg = null;
     for (const w of state.wordEntries) {
@@ -642,18 +951,20 @@
 
     if (state.repeatSentence && state.activeSegmentId !== null) {
       const activeObj = state.segmentRows.get(state.activeSegmentId)?.seg;
-      if (activeObj && activeObj.start !== null && activeObj.end !== null) {
-        if (t > activeObj.end + 0.15 || t < activeObj.start - 0.4) {
-          player.currentTime = activeObj.start;
+      const timing = activeObj ? getEffectiveSegmentTiming(activeObj) : null;
+      if (timing && timing.start !== null && timing.end !== null) {
+        if (t > timing.end + 0.15 || t < timing.start - 0.4) {
+          jumpToTime(timing.start, activeObj.id);
           return;
         }
       }
     } else if (activeWordSeg !== null) {
       setActiveSegment(activeWordSeg, true);
     } else {
-      const seg = chData.segments.find(
-        (s) => s.start !== null && s.end !== null && t >= s.start - 0.08 && t <= s.end + 0.08
-      );
+      const seg = chData.segments.find((s) => {
+        const timing = getEffectiveSegmentTiming(s);
+        return timing.start !== null && timing.end !== null && t >= timing.start - 0.08 && t <= timing.end + 0.08;
+      });
       if (seg) setActiveSegment(seg.id, true);
     }
 
@@ -673,14 +984,17 @@
   function applySearchHighlight() {
     const hasMedia = Boolean(state.bundle?.mediaBlob && state.bundle?.meta?.source_type !== "text");
     const q = ((hasMedia ? $("transcriptSearch").value : $("textSearch").value) || "").trim();
+    const qLower = q.toLowerCase();
     for (const item of state.wordEntries) {
-      item.span.classList.toggle("search-match", Boolean(q && item.text.includes(q)));
+      item.span.classList.toggle("search-match", Boolean(qLower && item.text.toLowerCase().includes(qLower)));
     }
     for (const { row, seg } of state.segmentRows.values()) {
       const hit =
-        q &&
-        ((seg.ja_text && seg.ja_text.includes(q)) ||
-          (seg.original_text && seg.original_text.includes(q)));
+        qLower &&
+        ((seg.ja_text && seg.ja_text.toLowerCase().includes(qLower)) ||
+          (seg.translated_text && seg.translated_text.toLowerCase().includes(qLower)) ||
+          (seg.dub_text && seg.dub_text.toLowerCase().includes(qLower)) ||
+          (seg.original_text && seg.original_text.toLowerCase().includes(qLower)));
       row.style.outline = hit ? "1px solid #38bdf8" : "";
     }
   }
@@ -717,17 +1031,56 @@
 
   for (const player of [$("videoPlayer"), $("audioPlayer")]) {
     player.addEventListener("timeupdate", () => onTimeUpdate(player));
-    player.addEventListener("play", () => ($("playPauseBtn").textContent = "⏸ Pause"));
-    player.addEventListener("pause", () => ($("playPauseBtn").textContent = "▶ Play"));
+    player.addEventListener("play", () => {
+      if (player !== getActiveMediaEl()) return;
+      $("playPauseBtn").textContent = "⏸ Pause";
+      if (isDualSyncLegacyDub() && player === $("videoPlayer")) {
+        const dap = $("dubAudioPlayer");
+        dap.currentTime = Math.max(0, Number(player.currentTime || 0) - getChapterStartOffset());
+        dap.playbackRate = player.playbackRate || 1;
+        dap.play().catch(() => {});
+      }
+    });
+    player.addEventListener("pause", () => {
+      if (player !== getActiveMediaEl()) return;
+      $("playPauseBtn").textContent = "▶ Play";
+      if (isDualSyncLegacyDub() && player === $("videoPlayer")) {
+        $("dubAudioPlayer").pause();
+      }
+    });
   }
+  $("videoPlayer").addEventListener("seeked", () => {
+    if (isDualSyncLegacyDub()) {
+      $("dubAudioPlayer").currentTime = Math.max(
+        0,
+        Number($("videoPlayer").currentTime || 0) - getChapterStartOffset()
+      );
+    }
+  });
+  $("videoPlayer").addEventListener("ratechange", () => {
+    if (isDualSyncLegacyDub()) {
+      $("dubAudioPlayer").playbackRate = $("videoPlayer").playbackRate || 1;
+    }
+  });
   $("playPauseBtn").addEventListener("click", () => {
     const p = getActiveMediaEl();
     if (!p) return;
     if (p.paused) p.play().catch(() => {}); else p.pause();
   });
   $("playbackSpeed").addEventListener("change", () => {
-    const p = getActiveMediaEl();
-    if (p) p.playbackRate = parseFloat($("playbackSpeed").value || "1");
+    const rate = parseFloat($("playbackSpeed").value || "1");
+    for (const el of [$("videoPlayer"), $("audioPlayer"), $("dubAudioPlayer")]) {
+      el.playbackRate = rate;
+    }
+  });
+  document.querySelectorAll("#audioChannelGroup [data-channel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextChannel = btn.dataset.channel;
+      if (nextChannel === state.audioChannel) return;
+      state.audioChannel = nextChannel;
+      applyAudioChannelUI({ preservePlayback: true });
+      renderTranscript();
+    });
   });
   $("repeatSentenceBtn").addEventListener("click", () => {
     state.repeatSentence = !state.repeatSentence;

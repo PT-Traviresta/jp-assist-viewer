@@ -64,12 +64,17 @@
           <div class="media-player-wrap">
             <video id="videoPlayer" class="media-el hidden" controls playsinline preload="metadata"></video>
             <audio id="audioPlayer" class="media-el hidden" controls preload="metadata"></audio>
+            <audio id="dubAudioPlayer" class="media-el hidden" controls preload="auto"></audio>
           </div>
           <div class="player-controls-bar">
             <div class="controls-left">
               <button id="playPauseBtn" class="ctrl-btn">▶ Play</button>
               <button id="repeatSentenceBtn" class="ctrl-btn">🔁 Repeat: Off</button>
               <button id="autoScrollBtn" class="ctrl-btn active">📜 Auto-scroll</button>
+              <div id="audioChannelGroup" class="segmented hidden" title="Switch audio channel">
+                <button class="seg-btn active" data-channel="original">Original</button>
+                <button class="seg-btn" data-channel="dub">JP Dub</button>
+              </div>
               <label class="speed-label">
                 Speed
                 <select id="playbackSpeed">
